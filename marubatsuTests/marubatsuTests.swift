@@ -9,6 +9,7 @@
 
 import Testing
 import Foundation
+import Observation
 @testable import marubatsu
 
 // MARK: - Mark
@@ -46,38 +47,96 @@ struct GameEngineTests {
         #expect(e.lines.allSatisfy { $0.count == 4 })
     }
 
-    @Test func boardGrowsEveryTwoWins() {
+    @Test func boardGrowsEveryWinAndSevenWinsConquer() {
         var e = GameEngine()
-        #expect(e.size == 4)
-        e.startNextRound(after: .userWin)              // streak1
-        #expect(e.size == 4 && e.streak == 1)
-        e.startNextRound(after: .userWin)              // streak2 → 5×5
-        #expect(e.size == 5 && e.cellCount == 25 && e.lines.count == 12)
-        for _ in 0..<10 { e.startNextRound(after: .userWin) }  // streak12 → 10×10
-        #expect(e.streak == 12 && e.size == 10)
-        #expect(e.isCompleteVictory == false)
-        e.startNextRound(after: .userWin)              // streak13、まだ10
-        #expect(e.size == 10 && e.isCompleteVictory == false)
-        e.startNextRound(after: .userWin)              // streak14 → 完全勝利
-        #expect(e.isCompleteVictory == true)
+        for floor in 1...6 {
+            e.startNextRound(after: .userWin)
+            #expect(e.size == 4 + floor && !e.isCompleteVictory)
+        }
+        e.startNextRound(after: .userWin)
+        #expect(e.size == 10 && e.isCompleteVictory)
     }
 
-    @Test func growPreservesExistingMarks() {
+    @Test func growKeepsOtherMarksTopLeftAndResetsStacks() {
         var e = GameEngine()
-        _ = e.place(at: 0)                              // O を index0 に
-        #expect(e.board[0] == .o)
-        e.startNextRound(after: .userWin)               // streak1, 4×4 維持
-        #expect(e.size == 4 && e.board[0] == .o)
-        e.startNextRound(after: .userWin)               // streak2 → 5×5 拡張
-        #expect(e.size == 5 && e.board.count == 25)
-        #expect(e.board[0] == .o)                        // 左上に温存
-        #expect(e.placers[0] == .o)
-        #expect(e.board[24] == .empty)                   // 新規領域は空
+        _ = e.place(at: 0)
+        _ = e.place(at: 5)
+        e.startNextRound(after: .userWin)
+        #expect(e.size == 5)
+        #expect(e.board[0] == .o && e.board[6] == .x)    // (1,1) は 5×5 で index 6
+        #expect(e.board[24] == .empty)
+        #expect(e.stacks == Array(repeating: 0, count: 25))
+    }
+
+    @Test func winningLinesCrumbleAndCountsStayEven() {
+        var e = GameEngine()
+        for c in [0, 5, 1, 6, 2, 7, 3, 9, 4, 10, 8, 13, 12] { _ = e.place(at: c) }
+        e.startNextRound(after: .userWin)
+        #expect(e.firstPlayer == .x && e.currentPlayer == .x)
+        #expect(e.lineCount(.o) == 0)
+        #expect(e.markCount(.x) <= e.markCount(.o))
+        #expect(e.lastMove == nil && e.forbiddenCells.isEmpty && e.outcome() == nil)
+    }
+
+    @Test func thirdStackSealsTheCell() {
+        // 3回目で封印。直前マスの制限が外れても置けない。
+        var stacks = Array(repeating: 0, count: 16)
+        stacks[5] = 2
+        var marks = Array(repeating: Mark.empty, count: 16)
+        marks[5] = .x
+        var e = GameEngine(size: 4, marks: marks, stacks: stacks)
+        #expect(MoveKind.of(5, in: e) == .seal)
+        #expect(e.place(at: 5) == true)
+        #expect(e.isSealed(5) && e.board[5] == .o)
+        while e.lastMove == 5 { _ = e.place(at: e.legalCells[0]) }
+        #expect(e.forbiddenCells.contains(5))
+        #expect(e.place(at: 5) == false)
+    }
+
+    @Test func everyRandomRoundEndsOnEverySize() {
+        var rng = SplitMix64(seed: 42)
+        for size in 4...10 {
+            for _ in 0..<20 {
+                var e = GameEngine(size: size), moves = 0
+                while !e.isRoundOver {
+                    let l = e.legalCells
+                    #expect(!l.isEmpty)
+                    #expect(e.place(at: l[Int(rng.next() % UInt64(l.count))]) == true)
+                    moves += 1
+                }
+                #expect(moves <= e.sealLimit * e.cellCount)
+            }
+        }
+    }
+
+    @Test func searchBoardMatchesEngine() {
+        var rng = SplitMix64(seed: 9)
+        for g in 0..<40 {
+            var e = GameEngine(size: 4 + g % 7)
+            var b = SearchBoard(e)
+            while !e.isRoundOver {
+                let l = e.legalCells
+                #expect(l == b.legalMoves())
+                let c = l[Int(rng.next() % UInt64(l.count))]
+                _ = e.place(at: c)
+                _ = b.make(c)
+                let w: UInt8 = e.roundResult == nil ? 0 : (e.roundResult == .userWin ? 1 : 2)
+                #expect(w == b.winner)
+                if w == 0 { #expect(b.turn == (e.currentPlayer == .o ? 1 : 2)) }
+            }
+        }
+    }
+
+    @Test func engineSurvivesSaving() throws {
+        var e = GameEngine()
+        for c in [0, 4, 1, 5, 2, 0] { _ = e.place(at: c) }
+        let back = try JSONDecoder().decode(GameEngine.self, from: JSONEncoder().encode(e))
+        #expect(back == e)
     }
 
     @Test func resetSessionReturnsToFourByFour() {
         var e = GameEngine()
-        for _ in 0..<4 { e.startNextRound(after: .userWin) }   // 6×6 へ
+        for _ in 0..<2 { e.startNextRound(after: .userWin) }   // 6×6 へ
         #expect(e.size == 6)
         e.resetSession()
         #expect(e.size == 4 && e.cellCount == 16 && e.streak == 0)
@@ -125,25 +184,6 @@ struct GameEngineTests {
         for c in [0, 3, 1, 7, 2, 11, 4, 12, 5, 13, 6, 14, 8, 15] { _ = e.place(at: c) }
         #expect(e.outcome() == .userLoss)
         #expect(e.moveCount == 14)
-    }
-
-    @Test func startNextRoundTogglesFirstPlayerAndKeepsBoard() {
-        var e = GameEngine()
-        for c in [0, 5, 1, 6, 2, 7, 3, 9, 4, 10, 8, 13, 12] { _ = e.place(at: c) }
-        #expect(e.outcome() == .userWin)
-        #expect(e.firstPlayer == .o)
-        let boardBefore = e.board
-        let placersBefore = e.placers
-        e.startNextRound(after: .userWin)
-        #expect(e.streak == 1)
-        #expect(e.firstPlayer == .x)
-        #expect(e.currentPlayer == .x)
-        #expect(e.board == boardBefore)
-        #expect(e.placers == placersBefore)
-        #expect(e.moveCount == 0)
-        #expect(e.lastMove == nil)
-        #expect(e.forbiddenCells.isEmpty)
-        #expect(e.outcome() == nil)
     }
 
     @Test func resetSessionRestoresInitialState() {
@@ -234,15 +274,6 @@ struct GameEngineTests {
 
 struct AIPlayerTests {
 
-    @Test func difficultyIsMonotonic() {
-        var last = AIPlayer.difficultyLevel(forStreak: 0)
-        for s in 0...20 {
-            let lvl = AIPlayer.difficultyLevel(forStreak: s)
-            #expect(lvl >= last)
-            last = lvl
-        }
-    }
-
     @Test func chooseMoveReturnsLegalCellAndAvoidsForbidden() {
         var e = GameEngine()
         _ = e.place(at: 5)
@@ -265,39 +296,116 @@ struct AIPlayerTests {
         #expect(n.outcome() == .userLoss)
     }
 
-    @Test func maxLevelIsDeterministic() {
-        var e = GameEngine()
-        for c in [3, 0, 4] { _ = e.place(at: c) }
-        #expect(e.currentPlayer == .x)
-        let m1 = AIPlayer.chooseMove(engine: e, rng: { 0.99 })
-        let m2 = AIPlayer.chooseMove(engine: e, rng: { 0.01 })
-        #expect(m1 == m2)
-        #expect((0..<16).contains(m1))
-    }
-
-    @Test func heuristicProviderReturnsLegalMove() async {
-        var e = GameEngine()
-        _ = e.place(at: 0)
-        let m = await HeuristicAIProvider().chooseMove(engine: e, level: 0)
-        #expect((0..<16).contains(m))
-        #expect(!e.forbiddenCells.contains(m))
+    @Test func sameSeedSameMoveOnEveryFloor() {
+        for o in Opponent.all {
+            var e = GameEngine(size: o.size)
+            for c in [3, 0, 7] { _ = e.place(at: c) }
+            let a = AIPlayer.chooseMove(engine: e, profile: o.profile, seed: 5)
+            #expect(a == AIPlayer.chooseMove(engine: e, profile: o.profile, seed: 5))
+            #expect(!e.forbiddenCells.contains(a))
+        }
     }
 }
 
-// MARK: - BestStreakStore
+// MARK: - 今日の一局
 
-struct BestStreakStoreTests {
+struct DailyBoardTests {
+    private func date(_ s: String) -> Date { ISO8601DateFormatter().date(from: s)! }
 
-    @Test func updatesOnlyWhenGreater() {
-        let suiteName = "test.bestStreak.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+    /// Game Center の「今日の一局」は日本時間の0時に切り替わる。盤面も同じ瞬間に替わること。
+    @Test func boardChangesAtMidnightInJapan() {
+        let before = DailyBoard(date: date("2027-01-02T14:59:59Z"))
+        let after = DailyBoard(date: date("2027-01-02T15:00:00Z"))
+        #expect(before.key == "2027-01-02" && before.number == 2)
+        #expect(after.key == "2027-01-03" && after.number == 3)
+    }
 
-        let store = BestStreakStore(defaults: defaults)
-        #expect(store.value == 0)
-        #expect(store.update(with: 3) == 3)
-        #expect(store.update(with: 2) == 3)
-        #expect(store.update(with: 5) == 5)
-        #expect(store.value == 5)
+    @Test func boardIsFairAndRepeatable() {
+        for d in 0..<100 {
+            let b = DailyBoard(date: date("2027-01-01T03:00:00Z").addingTimeInterval(Double(d) * 86400))
+            let e = b.makeEngine()
+            #expect(e == b.makeEngine())
+            #expect(e.markCount(.o) == 5 && e.markCount(.x) == 5 && e.currentPlayer == .o)
+        }
+    }
+}
+
+// MARK: - 記録
+
+@MainActor
+struct ProgressStoreTests {
+    private func fresh() -> UserDefaults { UserDefaults(suiteName: "test.\(UUID().uuidString)")! }
+
+    @Test func keepsOnlyFirstDailyWin() {
+        let d = fresh(), p = ProgressStore(defaults: d)
+        p.recordDaily("2027-01-01", won: false, log: [.place])
+        p.recordDaily("2027-01-01", won: true, log: [.place, .capture])
+        p.recordDaily("2027-01-01", won: true, log: [.place])
+        let r = ProgressStore(defaults: d).daily["2027-01-01"]
+        #expect(r?.attempts == 2 && r?.moves == 2)
+    }
+
+    @Test func dailyStreakSurvivesUntilTonight() {
+        let p = ProgressStore(defaults: fresh())
+        let today = Date()
+        for back in 1...3 {
+            p.recordDaily(DailyBoard(date: Calendar.current.date(byAdding: .day, value: -back, to: today)!).key,
+                          won: true, log: [.place])
+        }
+        #expect(p.dailyStreak(today: today) == 3)
+        p.recordDaily(DailyBoard(date: today).key, won: true, log: [.place])
+        #expect(p.dailyStreak(today: today) == 4)
+    }
+
+    @Test func oldBestStreakIsKept() {
+        let d = fresh(); d.set(9, forKey: "bestStreak")
+        let p = ProgressStore(defaults: d)
+        #expect(p.legacyBestStreak == 9 && p.bestFloor == 0)
+        #expect(p.recordFloor(2) && !p.recordFloor(1) && p.bestFloor == 2)
+        #expect(d.integer(forKey: "bestStreak") == 9)
+    }
+
+    @Test func towerResumesWhereItStopped() async throws {
+        let p = ProgressStore(defaults: fresh())
+        let a = GameViewModel(mode: .tower, progress: p, stepDelay: .zero, revealDelay: .zero)
+        a.tap(5)
+        for _ in 0..<200 where !a.isInputEnabled { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(a.isInputEnabled)
+        let b = GameViewModel(mode: .tower, progress: p)
+        #expect(b.engine == a.engine && b.log == [.place])
+    }
+
+    @Test func viewIsToldWhenInputComesBack() async throws {
+        let m = GameViewModel(mode: .tower, progress: ProgressStore(defaults: fresh()),
+                              stepDelay: .zero, revealDelay: .zero)
+        // 画面と同じく「変化の通知が来たときだけ」読み直す。
+        final class Seen { var enabled = true }
+        let seen = Seen()
+        func watch() {
+            withObservationTracking { seen.enabled = m.isInputEnabled } onChange: {
+                Task { @MainActor in watch() }
+            }
+        }
+        watch()
+        for i in [5, 0, 15] {
+            m.tap(i)
+            for _ in 0..<200 where !m.isInputEnabled { try await Task.sleep(for: .milliseconds(20)) }
+            try await Task.sleep(for: .milliseconds(50))
+            #expect(seen.enabled == m.isInputEnabled && seen.enabled)
+        }
+    }
+
+    @Test func adsWaitForGraceAndInterval() {
+        #expect(!Ads.shouldShow(finished: 3, sinceAd: 3, elapsed: 999))
+        #expect(!Ads.shouldShow(finished: 9, sinceAd: 2, elapsed: 999))
+        #expect(!Ads.shouldShow(finished: 9, sinceAd: 3, elapsed: 60))
+        #expect(Ads.shouldShow(finished: 9, sinceAd: 3, elapsed: 180))
+    }
+
+    @Test func tutorialAnswersAreLegal() {
+        for l in TutorialView.lessons { for a in l.answers { #expect(!l.engine.forbiddenCells.contains(a)) } }
+        var win = TutorialView.lessons[2].engine
+        _ = win.place(at: 12)
+        #expect(win.outcome() == .userWin)
     }
 }

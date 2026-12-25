@@ -7,7 +7,7 @@
 
 import Foundation
 
-enum Mark: Equatable, Sendable {
+nonisolated enum Mark: String, Codable, Equatable, Sendable {
     case empty
     case o   // ユーザー
     case x   // AI

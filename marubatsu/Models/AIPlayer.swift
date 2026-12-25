@@ -2,219 +2,254 @@
 //  AIPlayer.swift
 //  marubatsu
 //
-//  本ゲーム専用の強力 AI（UI 非依存・決定的）。
-//
-//  戦略の要点（このルールでの勝ち方 / 4x4 4目）:
-//  - 自分の (winLength-1) 連は残り1つが空でも相手でも1手必殺（空→自分 / 相手→奪取）。
-//  - 相手の脅威は「石を奪取して壊す」か「自分が先に並べる」でしか止まらない。
-//  - 自分の石の上に置くと相手の石に変わる（自滅）→ 基本は空マスで伸ばす。
-//  - 空マスで同時2脅威（フォーク）を作れば相手は1つしか潰せず勝てる。
-//  実装: 反復深化 α-β＋置換表＋脅威ベース評価＋静止探索＋手順並べ替え。
+//  本ゲーム専用の探索 AI（UI 非依存）。
+//  ・反復深化 α-β。ライン集計は差分更新し、make/undo で高速に読む
+//  ・読む量は「秒数」ではなく「着手の試行回数」で区切る＝どの端末でも同じ手を返す
+//  ・弱い相手は読みの浅さと「緩手」の割合で作る。緩手も seed から決まる
 //
 
 import Foundation
 
-enum AIPlayer {
+/// 相手の強さ。
+nonisolated struct AIProfile: Codable, Equatable, Sendable {
+    var depth: Int
+    /// 各局面で読む候補手の数。
+    var beam: Int
+    /// 着手の試行回数の上限。
+    var budget: Int
+    /// 緩手を打つ割合（0...1）。
+    var slip: Double
 
-    static let maxLevel = 5
+    static let maxHard = AIProfile(depth: 8, beam: 14, budget: 1_500_000, slip: 0)
+}
 
-    /// 互換のため残置（強さには未使用：AI は常に最強）。
-    static func difficultyLevel(forStreak streak: Int) -> Int {
-        max(0, min(streak, maxLevel))
+/// 端末に依存しない決定的な乱数。
+nonisolated struct SplitMix64: RandomNumberGenerator, Sendable {
+    var state: UInt64
+    init(seed: UInt64) { state = seed }
+    mutating func next() -> UInt64 {
+        state &+= 0x9E37_79B9_7F4A_7C15
+        var z = state
+        z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+        z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+        return z ^ (z >> 31)
     }
+    mutating func unit() -> Double { Double(next() >> 11) / Double(1 << 53) }
+}
 
-    private static let winScore = 1_000_000
-    // 4x4 は分岐16・実質無限深さ。応答性優先で控えめに（強いが完全読みでない＝
-    // 盤が広いぶん人間に勝機あり）。決定的（ノード予算で再現可能）。
-    private static let maxDepth = 5
-    private static let nodeBudget = 45_000
+nonisolated enum AIPlayer {
 
-    /// 相手の直前マスを除いた合法手。
-    private static func legalCells(_ e: GameEngine) -> [Int] {
-        (0..<e.cellCount).filter { !e.forbiddenCells.contains($0) }
-    }
-
-    /// AI（×）の着手を1つ返す。返値は常に合法手。連勝に関係なく常に最強。
+    /// 現手番の着手を1つ返す。返値は常に合法手。同じ局面・profile・seed なら同じ手。
     static func chooseMove(engine: GameEngine,
-                           level: Int = 0,
-                           rng: () -> Double = { 0 }) -> Int {
-        _ = level; _ = rng
-        let legal = legalCells(engine)
-        guard let firstLegal = legal.first else { return 0 }
+                           profile: AIProfile = .maxHard,
+                           seed: UInt64 = 0) -> Int {
+        var b = SearchBoard(engine)
+        let legal = b.legalMoves()
+        guard let first = legal.first else { return 0 }
+        let me = b.turn
 
-        // 1) 即勝ち手があれば即取る。
+        // 即勝ちは緩手でも必ず取る。
         for c in legal {
-            var e = engine
-            if e.place(at: c), e.outcome() == .userLoss { return c }
+            let u = b.make(c)
+            let won = b.winner == me
+            b.undo(u)
+            if won { return c }
         }
 
-        // 2) 反復深化 α-β（ノード上限まで深掘り＝決定的・再現可能）。
-        var nodes = 0
-        var table: [Int: (depth: Int, value: Int)] = [:]
-        var bestMove = firstLegal
-
-        for depth in 1...maxDepth {
-            if nodes > nodeBudget { break }
-            var localBest = firstLegal
-            var localValue = Int.min
-            var alpha = -winScore - maxDepth
-            let beta = winScore + maxDepth
-            let ordered = orderedMoves(engine, preferred: bestMove)
-            for c in ordered {
-                var child = engine
-                guard child.place(at: c) else { continue }
-                let v = child.isRoundOver
-                    ? terminal(child, ply: 1)
-                    : search(child, depth: depth - 1, ply: 1,
-                             alpha: alpha, beta: beta,
-                             nodes: &nodes, table: &table)
-                if v > localValue {
-                    localValue = v
-                    localBest = c
-                }
-                alpha = max(alpha, v)
-            }
-            // この深さを予算内で完了した場合のみ採用（部分結果は捨てる）。
-            if nodes <= nodeBudget {
-                bestMove = localBest
-                if localValue >= winScore { break }   // 必勝確定
-            } else {
-                break
-            }
+        var rng = SplitMix64(seed: seed &+ UInt64(engine.moveCount) &* 1_000_003
+                                 &+ UInt64(engine.streak) &* 7_919)
+        if profile.slip > 0, rng.unit() < profile.slip {
+            return legal[Int(rng.next() % UInt64(legal.count))]
         }
-        return bestMove
+
+        var left = profile.budget
+        var best = first
+        for depth in 1...max(1, profile.depth) {
+            guard let r = b.bestRoot(depth: depth, beam: profile.beam,
+                                     preferred: best, left: &left) else { break }
+            best = r.move
+            if abs(r.value) > SearchBoard.win / 2 { break }
+        }
+        return best
+    }
+}
+
+/// 探索用の可変盤。0=空 1=O 2=X。評価は X 視点。
+nonisolated struct SearchBoard {
+    static let win = 10_000_000
+
+    struct Undo {
+        let cell: Int, old: UInt8, turn: UInt8, last: Int
+        let lo: UInt64, hi: UInt64, moves: Int, winner: UInt8
     }
 
-    // MARK: - 探索（X 視点 minimax + α-β）
+    let n: Int, count: Int, seal: Int
+    private let linesOf: [[Int]]
+    private let weight: [Int]           // 完成まであと k マスのラインの価値
+    private var cell: [UInt8]
+    private var stack: [UInt8]
+    private var lineO: [Int], lineX: [Int]
+    private var total = [0, 0, 0]
+    private var score = 0
+    private var last: Int
+    private var lo: UInt64 = 0, hi: UInt64 = 0   // この手番で置いたマス
+    private var moves: Int
+    private(set) var turn: UInt8
+    private(set) var winner: UInt8 = 0
 
-    private static func terminal(_ e: GameEngine, ply: Int) -> Int {
-        switch e.roundResult {
-        case .userLoss: return winScore - ply     // X 勝ち（早いほど高い）
-        case .userWin:  return -(winScore - ply)  // O 勝ち
-        case nil:       return 0
+    init(_ e: GameEngine) {
+        n = e.size; count = e.cellCount; seal = e.sealLimit
+        cell = e.board.map { $0 == .empty ? 0 : ($0 == .o ? 1 : 2) }
+        stack = e.stacks.map { UInt8($0) }
+        last = e.lastMove ?? -1
+        moves = e.movesThisTurn
+        turn = e.currentPlayer == .o ? 1 : 2
+        var of = Array(repeating: [Int](), count: e.cellCount)
+        for (k, line) in e.lines.enumerated() { for c in line { of[c].append(k) } }
+        linesOf = of
+        lineO = e.lines.map { l in l.reduce(0) { $0 + (e.board[$1] == .o ? 1 : 0) } }
+        lineX = e.lines.map { l in l.reduce(0) { $0 + (e.board[$1] == .x ? 1 : 0) } }
+        let near = [30_000, 1_200, 260, 70, 24, 9]
+        let size = e.size
+        weight = (0...size).map { $0 < near.count ? near[$0] : max(0, size - $0) }
+        for c in cell { total[Int(c)] += 1 }
+        for k in lineO.indices { score += weight[n - lineX[k]] - weight[n - lineO[k]] }
+        for c in e.placedThisTurn { mark(c) }
+    }
+
+    private mutating func mark(_ c: Int) {
+        if c < 64 { lo |= 1 << UInt64(c) } else { hi |= 1 << UInt64(c - 64) }
+    }
+    private func isLegal(_ c: Int) -> Bool {
+        if c == last || Int(stack[c]) >= seal { return false }
+        return c < 64 ? (lo >> UInt64(c)) & 1 == 0 : (hi >> UInt64(c - 64)) & 1 == 0
+    }
+    func legalMoves() -> [Int] { (0..<count).filter(isLegal) }
+    private func hasLegal() -> Bool {
+        for c in 0..<count where isLegal(c) { return true }
+        return false
+    }
+
+    private mutating func set(_ c: Int, _ v: UInt8) {
+        let old = cell[c]
+        if old == v { return }
+        total[Int(old)] -= 1; total[Int(v)] += 1
+        for k in linesOf[c] {
+            score -= weight[n - lineX[k]] - weight[n - lineO[k]]
+            if old == 1 { lineO[k] -= 1 } else if old == 2 { lineX[k] -= 1 }
+            if v == 1 { lineO[k] += 1 } else if v == 2 { lineX[k] += 1 }
+            score += weight[n - lineX[k]] - weight[n - lineO[k]]
+        }
+        cell[c] = v
+    }
+    private func full(_ p: UInt8) -> Int {
+        var t = 0
+        if p == 1 { for v in lineO where v == n { t += 1 } }
+        else { for v in lineX where v == n { t += 1 } }
+        return t
+    }
+
+    mutating func make(_ c: Int) -> Undo {
+        let u = Undo(cell: c, old: cell[c], turn: turn, last: last,
+                     lo: lo, hi: hi, moves: moves, winner: winner)
+        let me = turn, other = 3 - turn
+        set(c, cell[c] == me ? other : me)
+        stack[c] += 1
+        last = c
+        mark(c)
+        if full(me) >= 2 { winner = me; return u }
+        if full(other) >= 2 { winner = other; return u }
+        moves += 1
+        let done = me == 1 ? total[1] >= total[2] + 1 : total[2] >= total[1]
+        if done || moves >= count { pass() }
+        if !hasLegal() {
+            if lo != 0 || hi != 0 { pass() }
+            if !hasLegal() {
+                winner = (full(1), total[1]) > (full(2), total[2]) ? 1 : 2
+            }
+        }
+        return u
+    }
+    private mutating func pass() { turn = 3 - turn; lo = 0; hi = 0; moves = 0 }
+
+    mutating func undo(_ u: Undo) {
+        set(u.cell, u.old)
+        stack[u.cell] -= 1
+        turn = u.turn; last = u.last; lo = u.lo; hi = u.hi
+        moves = u.moves; winner = u.winner
+    }
+
+    private func value(_ ply: Int) -> Int {
+        switch winner {
+        case 1: return -(Self.win - ply)
+        case 2: return Self.win - ply
+        default: return score
         }
     }
 
-    /// X 視点スコア（X が最大化、O が最小化）。
-    private static func search(_ e: GameEngine, depth: Int, ply: Int,
-                               alpha: Int, beta: Int,
-                               nodes: inout Int,
-                               table: inout [Int: (depth: Int, value: Int)]) -> Int {
-        nodes += 1
-        if e.isRoundOver { return terminal(e, ply: ply) }
-        if depth <= 0 || nodes > nodeBudget {
-            return quiescence(e)
+    /// 有望な順に最大 beam 手。
+    private mutating func ordered(beam: Int, preferred: Int?, left: inout Int) -> [Int] {
+        let sign = turn == 2 ? 1 : -1
+        var s: [(c: Int, v: Int)] = []
+        s.reserveCapacity(count)
+        for c in 0..<count where isLegal(c) {
+            let u = make(c)
+            var v = value(0) * sign
+            undo(u)
+            if c == preferred { v += 2 * Self.win }
+            s.append((c, v))
         }
+        left -= s.count
+        s.sort { $0.v != $1.v ? $0.v > $1.v : $0.c < $1.c }
+        return s.prefix(beam).map(\.c)
+    }
 
-        let key = stateKey(e)
-        if let hit = table[key], hit.depth >= depth { return hit.value }
-
-        let maximizing = (e.currentPlayer == .x)
-        var a = alpha
-        var b = beta
-        var best = maximizing ? Int.min : Int.max
-
-        for c in orderedMoves(e, preferred: nil) {
-            var child = e
-            guard child.place(at: c) else { continue }
-            let v = child.isRoundOver
-                ? terminal(child, ply: ply + 1)
-                : search(child, depth: depth - 1, ply: ply + 1,
-                         alpha: a, beta: b, nodes: &nodes, table: &table)
-            if maximizing {
-                best = max(best, v); a = max(a, best)
-            } else {
-                best = min(best, v); b = min(b, best)
-            }
-            if a >= b { break }
+    /// 予算内に読み切れなければ nil。
+    mutating func bestRoot(depth: Int, beam: Int, preferred: Int,
+                           left: inout Int) -> (move: Int, value: Int)? {
+        let maxing = turn == 2
+        var best = (move: preferred, value: maxing ? Int.min : Int.max)
+        var a = Int.min, b = Int.max
+        // 根では候補を広めに取る。
+        for c in ordered(beam: beam * 2, preferred: preferred, left: &left) {
+            let u = make(c)
+            let v = search(depth - 1, 1, beam, a, b, &left)
+            undo(u)
+            guard let v else { return nil }
+            if maxing ? v > best.value : v < best.value { best = (c, v) }
+            if maxing { a = max(a, v) } else { b = min(b, v) }
         }
-        if best == Int.min || best == Int.max { best = quiescence(e) }
-        table[key] = (depth, best)
         return best
     }
 
-    /// 静止評価: 手番側が即勝ち手を持つなら勝ち確定として返す。
-    private static func quiescence(_ e: GameEngine) -> Int {
-        let mover = e.currentPlayer
-        for c in legalCells(e) {
-            var n = e
-            if n.place(at: c), let r = n.roundResult {
-                if (mover == .x && r == .userLoss) || (mover == .o && r == .userWin) {
-                    return mover == .x ? (winScore - 1) : -(winScore - 1)
-                }
+    private mutating func search(_ depth: Int, _ ply: Int, _ beam: Int,
+                                 _ alpha: Int, _ beta: Int, _ left: inout Int) -> Int? {
+        if winner != 0 { return value(ply) }
+        if left <= 0 { return nil }
+        let maxing = turn == 2
+        if depth <= 0 {
+            // 静止評価: 手番側に即勝ちがあれば勝ちとみなす。
+            for c in 0..<count where isLegal(c) {
+                let me = turn
+                let u = make(c)
+                let w = winner == me
+                undo(u)
+                left -= 1
+                if w { return maxing ? Self.win - ply - 1 : -(Self.win - ply - 1) }
             }
+            return score
         }
-        return evaluate(e)
-    }
-
-    // MARK: - 評価（X 視点・脅威ベース）
-
-    /// 勝利＝N連ラインを2本同時保有。完成ライン数とリーチを重視。
-    private static func evaluate(_ e: GameEngine) -> Int {
-        let len = e.winLength
-        var score = 0
-        var xFull = 0, oFull = 0
-        for line in e.lines {
-            var xc = 0, oc = 0
-            for i in line {
-                switch e.board[i] {
-                case .x: xc += 1
-                case .o: oc += 1
-                case .empty: break
-                }
-            }
-            if xc == len { xFull += 1; score += 30_000 }
-            else if oc == len { oFull += 1; score -= 30_000 }
-            else if xc == len - 1 && oc == 0 { score += 400 }
-            else if oc == len - 1 && xc == 0 { score -= 400 }
-            else if xc > 0 && oc == 0 { score += xc * xc }
-            else if oc > 0 && xc == 0 { score -= oc * oc }
+        var a = alpha, b = beta
+        var best = maxing ? Int.min : Int.max
+        for c in ordered(beam: beam, preferred: nil, left: &left) {
+            let u = make(c)
+            let v = search(depth - 1, ply + 1, beam, a, b, &left)
+            undo(u)
+            guard let v else { return nil }
+            if maxing { best = max(best, v); a = max(a, v) }
+            else { best = min(best, v); b = min(b, v) }
+            if a >= b { break }
         }
-        // 完成1本は勝利(2本)に王手＝極めて有利。
-        if xFull >= 1 { score += 15_000 }
-        if oFull >= 1 { score -= 15_000 }
-        return score
-    }
-
-    // MARK: - 手順並べ替え（α-β 効率化）
-
-    private static func orderedMoves(_ e: GameEngine, preferred: Int?) -> [Int] {
-        let mover = e.currentPlayer
-        let cells = legalCells(e)
-        // 各手を簡易評価（即勝ち > 結果評価）。
-        let scored: [(c: Int, s: Int)] = cells.map { c in
-            var n = e
-            guard n.place(at: c) else { return (c, Int.min) }
-            if let r = n.roundResult {
-                let win = (mover == .x && r == .userLoss) || (mover == .o && r == .userWin)
-                return (c, win ? 10_000_000 : -10_000_000)
-            }
-            // X 視点評価を手番側視点へ。
-            let v = evaluate(n) * (mover == .x ? 1 : -1)
-            return (c, v)
-        }
-        var order = scored.sorted { $0.s > $1.s }.map { $0.c }
-        if let p = preferred, let idx = order.firstIndex(of: p) {
-            order.remove(at: idx)
-            order.insert(p, at: 0)
-        }
-        return order
-    }
-
-    // MARK: - 置換表キー
-
-    private static func markCode(_ m: Mark) -> Int {
-        switch m { case .empty: return 0; case .o: return 1; case .x: return 2 }
-    }
-
-    private static func stateKey(_ e: GameEngine) -> Int {
-        // 盤が最大10×10（100マス）まで拡張するため Hasher で安全にハッシュ。
-        var h = Hasher()
-        for m in e.board { h.combine(markCode(m)) }
-        h.combine(e.currentPlayer == .x)
-        h.combine(e.lastMove ?? -1)
-        for c in e.forbiddenCells.sorted() { h.combine(c) }
-        h.combine(e.movesThisTurn)
-        return h.finalize()
+        return best
     }
 }

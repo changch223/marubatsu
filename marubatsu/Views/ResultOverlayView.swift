@@ -2,66 +2,80 @@
 //  ResultOverlayView.swift
 //  marubatsu
 //
-//  連勝終了の結果カード（Apple HIG: マテリアル・明確な階層・主アクション強調）。
-//
 
 import SwiftUI
 
 struct ResultOverlayView: View {
-    let outcome: RoundOutcome
-    let finalStreak: Int
-    let bestStreak: Int
-    let isNewBest: Bool
-    let onRetry: () -> Void
+    let model: GameViewModel
+    let onPrimary: () -> Void
+    let onHome: () -> Void
+
+    private var won: Bool { model.phase == .won }
 
     var body: some View {
-        VStack(spacing: 22) {
-            Image(systemName: "flag.checkered")
-                .font(.system(size: 44))
-                .foregroundStyle(.secondary)
+        ZStack {
+            Theme.hole.opacity(0.72).ignoresSafeArea()
+            ScrollView {
+                VStack(spacing: 18) {
+                    title
+                        .font(.largeTitle.weight(.heavy))
+                        .multilineTextAlignment(.center)
+                        .accessibilityIdentifier("result")
+                    if model.engine.decidedByCount {
+                        Text("打てるマスがなくなり、ライン数とマスの数で判定").font(.footnote)
+                    }
+                    if model.isNewBest {
+                        Label("自己ベスト更新", systemImage: "trophy.fill").font(.headline)
+                    }
+                    Text(model.comment)
+                        .font(.body)
+                        .multilineTextAlignment(.center)
+                    Text(model.log.map(\.symbol).joined())
+                        .font(.title3)
+                        .multilineTextAlignment(.center)
+                        .accessibilityLabel("あなたの手：\(model.log.count)手")
+                    Text("○ 置いた　◎ 奪った　■ 封印した").font(.footnote)
 
-            Text("連勝終了")
-                .font(.title2.bold())
-
-            VStack(spacing: 6) {
-                Text("\(finalStreak)")
-                    .font(.system(size: 56, weight: .heavy, design: .rounded))
-                    .foregroundStyle(Color.accentColor)
-                    .contentTransition(.numericText())
-                Text("今回の連勝")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                    if model.mode == .tower, won, !model.isConquered {
+                        let next = Opponent.floor(forStreak: model.engine.streak + 1)
+                        Text("次は\(next.size)×\(next.size)、相手は「\(next.name)」。盤が広がり、重ねた回数は0に戻ります。")
+                            .font(.subheadline)
+                            .multilineTextAlignment(.center)
+                    }
+                    VStack(spacing: 10) {
+                        Button(action: onPrimary) { primaryLabel }
+                            .buttonStyle(PrimaryButton())
+                            .accessibilityIdentifier("primary")
+                        ShareLink(item: model.shareText) {
+                            Label("結果を共有", systemImage: "square.and.arrow.up")
+                        }
+                        .buttonStyle(SecondaryButton())
+                        Button("ホームへ", action: onHome).buttonStyle(SecondaryButton())
+                    }
+                }
+                .foregroundStyle(.white)
+                .padding(24)
+                .frame(maxWidth: 420)
+                .background(Theme.pit, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+                .padding(20)
+                .containerRelativeFrame(.vertical) { h, _ in h }
             }
-
-            Label("自己ベスト \(bestStreak)", systemImage: "trophy.fill")
-                .font(.headline)
-                .foregroundStyle(isNewBest ? Color.accentColor : .secondary)
-
-            if isNewBest && finalStreak > 0 {
-                Text("🎉 自己ベスト更新！")
-                    .font(.subheadline.bold())
-                    .transition(.scale)
-            }
-
-            Button(action: onRetry) {
-                Text("もう一度")
-                    .font(.headline)
-                    .frame(maxWidth: .infinity, minHeight: 50)
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.large)
-            .accessibilityHint("連勝数0・空の盤面で新しい連戦を始めます")
+            .scrollBounceBehavior(.basedOnSize)
         }
-        .padding(28)
-        .frame(maxWidth: 360)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 28, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 28, style: .continuous)
-                .strokeBorder(.primary.opacity(0.08))
-        )
-        .shadow(color: .black.opacity(0.18), radius: 24, y: 10)
-        .padding(28)
-        .accessibilityElement(children: .contain)
         .accessibilityAddTraits(.isModal)
+    }
+
+    @ViewBuilder private var title: some View {
+        if model.isConquered { Text("塔を制覇！") }
+        else if won { Text("\(model.log.count)手で勝ち！") }
+        else { Text("負け") }
+    }
+
+    @ViewBuilder private var primaryLabel: some View {
+        if model.mode == .tower {
+            if won && !model.isConquered { Text("次の階へ") } else { Text("4×4から挑戦") }
+        } else {
+            Text("同じ盤面でもう一度")
+        }
     }
 }

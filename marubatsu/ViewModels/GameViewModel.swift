@@ -2,9 +2,7 @@
 //  GameViewModel.swift
 //  marubatsu
 //
-//  GameEngine を駆動する @Observable 状態（Principle I）。
-//  UX フロー: ユーザー着手を即反映 → 「AI考え中」→ AI を1手ずつ可視更新 →
-//  決着時は勝利2ラインをハイライト表示 → 結果ポップアップ。
+//  1局の進行。あなたの着手を即反映 → AI を1手ずつ → 決着ラインを見せる → 結果。
 //
 
 import Foundation
@@ -14,155 +12,203 @@ import Observation
 @Observable
 final class GameViewModel {
 
-    private(set) var engine = GameEngine()
-    private(set) var lastOutcome: RoundOutcome?
-    private(set) var streakEnded = false
-    private(set) var completed = false        // 10×10 で2連勝＝完全勝利
-    private(set) var finalStreak = 0
-    private(set) var bestStreak: Int
-    private(set) var isNewBest = false
+    enum Mode: Equatable { case tower, daily(DailyBoard) }
+    enum Phase: Equatable { case playing, won, lost }
+    /// 音と振動のきっかけ。
+    enum Cue: Equatable { case place, capture, seal, line, win, lose, grow }
+
+    let mode: Mode
+    private(set) var engine: GameEngine
+    private(set) var phase: Phase = .playing
     private(set) var isAIThinking = false
-    /// 決着時に光らせる勝利ライン上のマス。
-    private(set) var highlightCells: Set<Int> = []
+    private(set) var highlight: Set<Int> = []
+    private(set) var log: [MoveKind] = []
+    private(set) var isNewBest = false
+    private(set) var comment = ""
+    private(set) var cue: Cue = .place
+    private(set) var cueCount = 0
 
-    @ObservationIgnored private let bestStore: BestStreakStore
-    @ObservationIgnored private let aiProvider: any AIMoveProviding
-    @ObservationIgnored private var aiTask: Task<Void, Never>?
+    @ObservationIgnored private let progress: ProgressStore
+    @ObservationIgnored private var seed: UInt64
+    /// isInputEnabled が参照するので監視対象にする（外すと盤が固まって見える）。
+    private var task: Task<Void, Never>?
+    @ObservationIgnored private let stepDelay: Duration
+    @ObservationIgnored private let revealDelay: Duration
+    @ObservationIgnored var onCue: (Cue) -> Void = { _ in }
+    @ObservationIgnored var onFinish: (GameViewModel) -> Void = { _ in }
 
-    /// AI の1手を見せる間隔 / 決着ラインを見せる時間。
-    private let stepDelay: Duration = .milliseconds(440)
-    private let revealDelay: Duration = .milliseconds(1200)
-
-    init(bestStore: BestStreakStore = BestStreakStore(),
-         aiProvider: any AIMoveProviding = makeAIProvider()) {
-        self.bestStore = bestStore
-        self.aiProvider = aiProvider
-        self.bestStreak = bestStore.value
+    init(mode: Mode, progress: ProgressStore,
+         stepDelay: Duration = .milliseconds(380),
+         revealDelay: Duration = .milliseconds(1100)) {
+        self.mode = mode
+        self.progress = progress
+        self.stepDelay = stepDelay
+        self.revealDelay = revealDelay
+        switch mode {
+        case .daily(let board):
+            engine = board.makeEngine()
+            seed = board.seed
+        case .tower:
+            if let s = progress.savedTower {
+                engine = s.engine; seed = s.seed; log = s.log
+            } else {
+                engine = GameEngine()
+                seed = .random(in: 0 ... .max)
+            }
+        }
     }
 
     // MARK: - 表示用
 
-    var currentStreak: Int { engine.streak }
-    var boardSize: Int { engine.size }
-    var firstPlayerIsUser: Bool { engine.firstPlayer == .o }
-    var forbiddenCells: Set<Int> { engine.forbiddenCells }
+    var opponent: Opponent { .floor(forStreak: engine.streak) }
+    var isConquered: Bool { mode == .tower && phase == .won && engine.streak + 1 >= GameEngine.floors }
+    var movesLeft: Int { isInputEnabled ? engine.movesRemainingThisTurn : 0 }
 
-    var userMovesRemaining: Int {
-        (!streakEnded && engine.currentPlayer == .o && !engine.isRoundOver)
-            ? engine.movesRemainingThisTurn : 0
+    var isInputEnabled: Bool {
+        phase == .playing && !isAIThinking && task == nil
+            && !engine.isRoundOver && engine.currentPlayer == .o
     }
-    var userHasDoubleTurn: Bool { userMovesRemaining > 1 }
 
     var cells: [CellDisplay] {
-        let forbidden = engine.forbiddenCells
-        let showForbidden = !streakEnded && !engine.isRoundOver
+        let forbidden = engine.isRoundOver ? [] : engine.forbiddenCells
         return (0..<engine.cellCount).map { i in
-            CellDisplay(
-                id: i,
-                mark: engine.board[i],
-                placer: engine.placers[i],
-                isLastMove: engine.lastMove == i,
-                isWinning: highlightCells.contains(i),
-                isForbidden: showForbidden && forbidden.contains(i)
-            )
+            CellDisplay(id: i, mark: engine.board[i], stack: engine.stacks[i],
+                        isSealed: engine.isSealed(i), isLastMove: engine.lastMove == i,
+                        isWinning: highlight.contains(i), isForbidden: forbidden.contains(i))
         }
     }
 
-    /// ユーザーが着手できる状態か（AI 思考中・決着表示中・AI 手番は不可）。
-    var isInputEnabled: Bool {
-        !streakEnded && !completed && !isAIThinking
-            && !engine.isRoundOver && engine.currentPlayer == .o
+    /// 結果カードの文章。場所は出さない。
+    var shareText: String {
+        let title: String
+        switch mode {
+        case .daily(let b): title = String(localized: "Max Hard マルバツ 今日の一局 #\(b.number)")
+        case .tower: title = String(localized: "Max Hard マルバツ 連勝の塔 \(engine.size)×\(engine.size)")
+        }
+        let result = phase == .won ? String(localized: "\(log.count)手で勝ち")
+                                   : String(localized: "\(log.count)手で負け")
+        return [title, result, log.map(\.symbol).joined(), "https://apps.apple.com/app/id6770073535"]
+            .joined(separator: "\n")
     }
 
     // MARK: - 操作
 
-    func tap(_ index: Int) {
-        guard isInputEnabled else { return }
-        guard engine.place(at: index) else { return }
-        // ユーザーの着手は即 UI 反映（このメソッドから戻ると SwiftUI が再描画）。
-        startAdvance()
+    /// 画面が出たとき。中断した対局が AI の番なら続きを打つ。
+    func start() {
+        guard phase == .playing, task == nil else { return }
+        if engine.isRoundOver || engine.currentPlayer == .x { run() }
     }
 
-    func retry() {
-        aiTask?.cancel()
-        aiTask = nil
+    /// 画面を離れるとき。塔の途中経過は保存済み。
+    func stop() {
+        task?.cancel()
+        task = nil
         isAIThinking = false
-        highlightCells = []
-        engine = GameEngine()      // 4×4 から再スタート
-        lastOutcome = nil
-        streakEnded = false
-        completed = false
-        finalStreak = 0
-        isNewBest = false
     }
 
-    // MARK: - 進行（非同期・一歩ずつ）
+    func tap(_ index: Int) {
+        guard isInputEnabled, !engine.forbiddenCells.contains(index) else { return }
+        play(index)
+        run()
+    }
 
-    private func startAdvance() {
-        guard aiTask == nil else { return }
-        aiTask = Task { [weak self] in
+    /// 勝った後、次の階へ。
+    func climb() {
+        guard mode == .tower, phase == .won, !isConquered else { return }
+        engine.startNextRound(after: .userWin)
+        highlight = []; log = []; comment = ""; isNewBest = false
+        phase = .playing
+        fire(.grow)
+        saveTower()
+        run(after: .milliseconds(700))
+    }
+
+    /// 最初から（塔は 4×4、今日の一局は同じ盤面）。
+    func restart() {
+        stop()
+        highlight = []; log = []; comment = ""; isNewBest = false
+        phase = .playing
+        switch mode {
+        case .daily(let b): engine = b.makeEngine()
+        case .tower:
+            engine = GameEngine()
+            seed = .random(in: 0 ... .max)
+            progress.saveTower(nil)
+        }
+    }
+
+    // MARK: - 進行
+
+    private func fire(_ c: Cue) {
+        cue = c
+        cueCount += 1
+        onCue(c)
+    }
+
+    private func play(_ index: Int) {
+        let mine = engine.currentPlayer == .o
+        let kind = MoveKind.of(index, in: engine)
+        let lines = max(engine.lineCount(.o), engine.lineCount(.x))
+        guard engine.place(at: index) else { return }
+        if mine { log.append(kind) }
+        let made = max(engine.lineCount(.o), engine.lineCount(.x)) > lines
+        fire(made ? .line : (kind == .seal ? .seal : (kind == .capture ? .capture : .place)))
+        saveTower()
+    }
+
+    private func saveTower() {
+        if mode == .tower { progress.saveTower(.init(engine: engine, seed: seed, log: log)) }
+    }
+
+    private func run(after delay: Duration = .zero) {
+        guard task == nil else { return }
+        task = Task { [weak self] in
+            if delay > .zero { try? await Task.sleep(for: delay) }
             await self?.advance()
         }
     }
 
     private func advance() async {
-        defer {
-            isAIThinking = false
-            aiTask = nil
-        }
-        while true {
-            if Task.isCancelled { return }
-
-            if let outcome = engine.outcome() {
-                await resolve(outcome)
-                if streakEnded || completed { return }
-                continue   // userWin: 次ラウンドへ（AI 先手なら継続）
-            }
-
-            if engine.currentPlayer != .x { return }   // ユーザー手番待ち
-
-            // 「AI 考え中」を表示してから計算（重い探索はバックグラウンド）。
+        while !Task.isCancelled {
+            if let outcome = engine.outcome() { await finish(outcome); return }
+            guard engine.currentPlayer == .x else { task = nil; return }
             isAIThinking = true
-            let level = AIPlayer.difficultyLevel(forStreak: engine.streak)
-            let move = await aiProvider.chooseMove(engine: engine, level: level)
+            let e = engine, s = seed
+            let profile: AIProfile
+            if case .daily = mode { profile = DailyBoard.profile } else { profile = opponent.profile }
+            // 軽い相手でも「考えて置いた」と分かる間を保つ。
+            async let pause: Void? = try? Task.sleep(for: stepDelay)
+            let move = await Task.detached(priority: .userInitiated) {
+                AIPlayer.chooseMove(engine: e, profile: profile, seed: s)
+            }.value
+            _ = await pause
             if Task.isCancelled { return }
             isAIThinking = false
-
-            if !engine.place(at: move) {
-                let safe = AIPlayer.chooseMove(engine: engine, level: level)
-                if !engine.place(at: safe) { return }
-            }
-            // この1手を見せてから次へ（AI の動きが一歩ずつ分かる）。
-            if engine.outcome() == nil {
-                try? await Task.sleep(for: stepDelay)
-            }
+            play(move)
         }
     }
 
-    /// 決着処理: 勝利2ラインをハイライトし、見せてから結果へ。
-    private func resolve(_ outcome: RoundOutcome) async {
-        lastOutcome = outcome
-        let winner: Mark = (outcome == .userWin) ? .o : .x
-        highlightCells = Set(engine.completedLines(winner).flatMap { $0 })
-        isAIThinking = false
-        try? await Task.sleep(for: revealDelay)   // 2ライン連結を見せる
-        if Task.isCancelled { return }
-
-        if outcome == .userWin {
-            highlightCells = []
-            engine.startNextRound(after: .userWin)
-            if engine.isCompleteVictory {
-                finalStreak = engine.streak
-                bestStreak = bestStore.update(with: finalStreak)
-                isNewBest = finalStreak > 0
-                completed = true       // 10×10 で2連勝＝完全勝利
-            }
-        } else {
-            finalStreak = engine.streak
-            let previousBest = bestStore.value
-            bestStreak = bestStore.update(with: finalStreak)
-            isNewBest = finalStreak > previousBest && finalStreak > 0
-            streakEnded = true        // ハイライトを見せた後に失敗ポップアップ
+    private func finish(_ outcome: RoundOutcome) async {
+        let won = outcome == .userWin
+        if !engine.decidedByCount {
+            highlight = Set(engine.completedLines(won ? .o : .x).flatMap { $0 })
         }
+        fire(won ? .win : .lose)
+        try? await Task.sleep(for: revealDelay)
+        if Task.isCancelled { return }
+        task = nil
+        progress.countFinishedGame()
+        switch mode {
+        case .daily(let b): progress.recordDaily(b.key, won: won, log: log)
+        case .tower:
+            if won { isNewBest = progress.recordFloor(engine.streak + 1) }
+            if !won || engine.streak + 1 >= GameEngine.floors { progress.saveTower(nil) }
+        }
+        comment = Commentator.fallback(won: won, byCount: engine.decidedByCount, log: log)
+        phase = won ? .won : .lost
+        onFinish(self)
+        let facts = Commentator.Facts(opponent: opponent.name, won: won, size: engine.size,
+                                      byCount: engine.decidedByCount, log: log)
+        if let line = await Commentator.generate(facts), phase != .playing { comment = line }
     }
 }

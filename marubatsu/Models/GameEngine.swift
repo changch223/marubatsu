@@ -2,29 +2,33 @@
 //  GameEngine.swift
 //  marubatsu
 //
-//  連勝でサイズが拡張する重ねがけマルバツの純粋ロジック（Principle II）。
+//  重ねマルバツの純粋ロジック（Principle II）。仕様: specs/002-next-gen/spec.md
 //  ・盤は N×N。勝利＝自分の「Nマス連ライン」を同時に2本（縦横＋主対角線2本）
-//  ・2連勝ごとに N が +1（4→5→…→10）。昇格時は既存の○×を左上に温存して拡張
-//  ・10×10 で2連勝＝完全勝利。敗北で連戦終了（次回は 4×4 から）
-//  ・交互着手 / 重ね置き可 / 結合ルール / 自動均衡（動的再計算）/ 着手禁止集合
+//  ・1勝ごとに N が +1（4→…→10）。7勝で塔を制覇。敗北で 4×4 から
+//  ・封印: 1ラウンドに同じマスへ重ねられるのは sealLimit 回まで
+//  ・打てるマスが無くなったら ライン数→マス数 で判定（同数は AI の勝ち）
 //
 
 import Foundation
 
-enum RoundOutcome: Equatable, Sendable {
+nonisolated enum RoundOutcome: String, Codable, Equatable, Sendable {
     case userWin
     case userLoss
 }
 
-struct GameEngine: Equatable, Sendable {
+nonisolated struct GameEngine: Codable, Equatable, Sendable {
 
     static let minSize = 4
     static let maxSize = 10
     static let linesToWin = 2
+    /// 同じマスに重ねられる回数。広い盤は長引くので少なくする。
+    static func sealLimit(forSize n: Int) -> Int { n >= 7 ? 2 : 3 }
+    /// 塔の階数（4×4〜10×10）。
+    static let floors = maxSize - minSize + 1
 
-    /// 連勝数 → 盤サイズ（2連勝ごとに+1、最大10）。
+    /// 連勝数 → 盤サイズ（1勝ごとに+1、最大10）。
     static func size(forStreak streak: Int) -> Int {
-        min(maxSize, minSize + streak / 2)
+        min(maxSize, minSize + streak)
     }
 
     /// N×N の勝利ライン（N行 + N列 + 主対角線2本、各長さN）。
@@ -49,13 +53,18 @@ struct GameEngine: Equatable, Sendable {
     private(set) var roundResult: RoundOutcome?
     private(set) var movesThisTurn: Int
     private(set) var placedThisTurn: Set<Int>
+    /// このラウンドで各マスに重ねた回数。
+    private(set) var stacks: [Int]
+    /// 2ラインではなく判定で決着したか。
+    private(set) var decidedByCount = false
 
     var cellCount: Int { size * size }
     var winLength: Int { size }
+    var sealLimit: Int { Self.sealLimit(forSize: size) }
     var maxMovesPerTurn: Int { cellCount }
 
-    /// 10×10 で2連勝＝完全勝利（昇格上限を超えた）。
-    var isCompleteVictory: Bool { (Self.minSize + streak / 2) > Self.maxSize }
+    /// 10×10 に勝った＝塔を制覇。
+    var isCompleteVictory: Bool { streak >= Self.floors }
 
     init(size: Int = GameEngine.minSize) {
         self.size = size
@@ -70,9 +79,26 @@ struct GameEngine: Equatable, Sendable {
         roundResult = nil
         movesThisTurn = 0
         placedThisTurn = []
+        stacks = Array(repeating: 0, count: size * size)
+    }
+
+    /// 既定の配置から始める（体験問題・今日の一局）。O の手番。
+    init(size: Int, marks: [Mark], stacks: [Int]? = nil) {
+        precondition(marks.count == size * size)
+        self.init(size: size)
+        board = marks
+        placers = marks.map { $0 == .empty ? nil : $0 }
+        if let stacks { self.stacks = stacks }
     }
 
     // MARK: - 集計
+
+    func isSealed(_ index: Int) -> Bool { stacks[index] >= sealLimit }
+
+    var legalCells: [Int] {
+        let f = forbiddenCells
+        return (0..<cellCount).filter { !f.contains($0) }
+    }
 
     func markCount(_ mark: Mark) -> Int {
         guard mark != .empty else { return 0 }
@@ -98,10 +124,11 @@ struct GameEngine: Equatable, Sendable {
 
     var isRoundOver: Bool { roundResult != nil }
 
-    /// この着手で置けないマス: 相手の直前マス＋この手番で既に置いたマス。
+    /// この着手で置けないマス: 直前マス＋この手番で既に置いたマス＋封印マス。
     var forbiddenCells: Set<Int> {
         var s = placedThisTurn
         if let l = lastMove { s.insert(l) }
+        for i in 0..<cellCount where isSealed(i) { s.insert(i) }
         return s
     }
 
@@ -138,6 +165,7 @@ struct GameEngine: Equatable, Sendable {
         board[index] = board[index].combine(placing: mover)
         placers[index] = mover
         lastMove = index
+        stacks[index] += 1
         placedThisTurn.insert(index)
         moveCount += 1
 
@@ -153,7 +181,20 @@ struct GameEngine: Equatable, Sendable {
         if turnSatisfied(for: mover) || movesThisTurn >= maxMovesPerTurn {
             beginTurn(for: mover.opponent)
         }
+        resolveIfStuck()
         return true
+    }
+
+    /// 打てるマスが無ければ相手へ手番を渡し、双方打てなければ判定で決着。
+    private mutating func resolveIfStuck() {
+        guard forbiddenCells.count >= cellCount else { return }
+        if !placedThisTurn.isEmpty {
+            beginTurn(for: currentPlayer.opponent)
+            if forbiddenCells.count < cellCount { return }
+        }
+        let o = (lineCount(.o), markCount(.o)), x = (lineCount(.x), markCount(.x))
+        decidedByCount = true
+        roundResult = o > x ? .userWin : .userLoss
     }
 
     func outcome() -> RoundOutcome? { roundResult }
@@ -174,9 +215,25 @@ struct GameEngine: Equatable, Sendable {
         lines = GameEngine.makeLines(ns)
     }
 
-    /// 次ラウンドへ。userWin で連勝+1・先手交代。2連勝ごとに盤を拡張（温存）。
+    /// 勝った2ラインの○と、同じ数までの×が砕けて消える。
+    /// 残すと次の盤で「あと1手」になり、勝負が始まる前に決まってしまうため。
+    private mutating func crumble() {
+        for i in Set(completedLines(.o).flatMap { $0 }) {
+            board[i] = .empty
+            placers[i] = nil
+        }
+        var extra = markCount(.x) - markCount(.o)
+        for i in board.indices.reversed() where extra > 0 && board[i] == .x {
+            board[i] = .empty
+            placers[i] = nil
+            extra -= 1
+        }
+    }
+
+    /// 次ラウンドへ。userWin で連勝+1・先手交代。盤を拡張（印は温存、重ね回数は0へ）。
     mutating func startNextRound(after outcome: RoundOutcome) {
         if outcome == .userWin {
+            crumble()
             streak += 1
             firstPlayer = firstPlayer.opponent
             let ns = Self.size(forStreak: streak)
@@ -184,21 +241,12 @@ struct GameEngine: Equatable, Sendable {
         }
         moveCount = 0
         roundResult = nil
+        decidedByCount = false
+        stacks = Array(repeating: 0, count: cellCount)
         lastMove = nil
         beginTurn(for: firstPlayer)
     }
 
     /// 連戦リセット（連勝0・4×4 空盤面・ユーザー先手）。
-    mutating func resetSession() {
-        size = Self.minSize
-        board = Array(repeating: .empty, count: size * size)
-        placers = Array(repeating: nil, count: size * size)
-        lines = GameEngine.makeLines(size)
-        firstPlayer = .o
-        moveCount = 0
-        streak = 0
-        lastMove = nil
-        roundResult = nil
-        beginTurn(for: .o)
-    }
+    mutating func resetSession() { self = GameEngine() }
 }
