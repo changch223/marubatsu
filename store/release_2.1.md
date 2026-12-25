@@ -103,7 +103,7 @@ Version 2.1 replaces the previous rules. No login is needed. Game Center is opti
 
 ## 提出前の確認
 - [x] Release の `ADMOB_APP_ID` / `ADMOB_BANNER_ID` / `ADMOB_INTERSTITIAL_ID` に本番 ID
-- [ ] AdMob で GDPR メッセージを作成して公開
-- [ ] Game Center のランキング2件を作成し、バージョンに追加
-- [ ] `main` の PRIVACY.md が v2.1 になっている
+- [x] AdMob で GDPR メッセージを作成して公開
+- [x] Game Center のランキング2件を作成し、バージョンに追加
+- [x] `main` の PRIVACY.md が v2.1 になっている
 - [ ] 実機で Apple Intelligence のひとことと AI の思考時間を確認
